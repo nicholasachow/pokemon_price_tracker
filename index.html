@@ -585,9 +585,9 @@ body {
 // CONFIG
 // =====================================================
 const TCG_API = 'https://api.pokemontcg.io/v2';
-const TCG_API_KEY = 'ad817680-3c79-4831-a7b8-5a16690ec5dd';
-const PPT_API = 'https://api.pokemonpricetracker.com';
-const PPT_API_KEY = 'pokeprice_free_4ac4f767a0b2b00f8e3295331ba93e95d49edb052ea7d69f';
+const TCG_API_KEY = '%%TCG_API_KEY%%';
+const PPT_API = 'https://www.pokemonpricetracker.com';
+const PPT_API_KEY = '%%PPT_API_KEY%%';
 
 const CACHE_KEY_RECENT = 'ppt_recent_searches';
 const CACHE_KEY_SETS = 'ppt_sets_cache';
@@ -602,6 +602,7 @@ const VENDOR_HIGH = 0.75;
 let searchTimeout = null;
 let currentCards = [];
 let setsMap = {}; // ptcgoCode -> set.id mapping
+let searchId = 0; // prevents stale searches from overwriting results
 
 // =====================================================
 // DOM
@@ -710,15 +711,23 @@ async function fetchTCG(query, pageSize = 20) {
   const headers = { 'Content-Type': 'application/json' };
   if (TCG_API_KEY) headers['X-Api-Key'] = TCG_API_KEY;
 
-  const url = `${TCG_API}/cards?q=${encodeURIComponent(query)}&pageSize=${pageSize}&orderBy=-set.releaseDate`;
-  const res = await fetch(url, { headers });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000); // 5s timeout
 
-  if (!res.ok) throw new Error(`TCG API error: ${res.status}`);
-  $tcgStatus.className = 'status-dot green';
-  return res.json();
+  const url = `${TCG_API}/cards?q=${encodeURIComponent(query)}&pageSize=${pageSize}&orderBy=-set.releaseDate`;
+  try {
+    const res = await fetch(url, { headers, signal: controller.signal });
+    clearTimeout(timeout);
+    if (!res.ok) throw new Error(`TCG API error: ${res.status}`);
+    $tcgStatus.className = 'status-dot green';
+    return res.json();
+  } catch (err) {
+    clearTimeout(timeout);
+    throw err;
+  }
 }
 
-async function fetchPPT(cardName) {
+async function fetchPPT(cardName, limit = 1) {
   if (!PPT_API_KEY) return null;
 
   const headers = {
@@ -727,15 +736,61 @@ async function fetchPPT(cardName) {
   };
 
   try {
-    const url = `${PPT_API}/api/v2/cards?search=${encodeURIComponent(cardName)}&includeEbay=true&limit=1`;
+    const url = `${PPT_API}/api/v2/cards?search=${encodeURIComponent(cardName)}&includeEbay=true&limit=${limit}`;
     const res = await fetch(url, { headers });
     if (!res.ok) return null;
     $pptStatus.className = 'status-dot green';
     const data = await res.json();
-    return data.data?.[0] || null;
+    return data.data || null;
   } catch {
+    $pptStatus.className = 'status-dot red';
     return null;
   }
+}
+
+// Normalize PriceTracker results to look like TCG API cards for rendering
+function pptToCard(item) {
+  // Build tcgplayer-like price variants from PPT's variants object
+  const tcgPrices = {};
+  if (item.variants) {
+    for (const [variantName, variantData] of Object.entries(item.variants)) {
+      const key = variantName.toLowerCase().replace(/\s+/g, '');
+      tcgPrices[variantName] = {
+        market: variantData.marketPrice ?? item.prices?.market ?? null,
+        low: variantData.lowPrice ?? item.prices?.low ?? null,
+        mid: null,
+        high: null,
+        directLow: null
+      };
+    }
+  } else if (item.prices) {
+    tcgPrices['Normal'] = {
+      market: item.prices.market ?? null,
+      low: item.prices.low ?? null,
+      mid: null,
+      high: null,
+      directLow: null
+    };
+  }
+
+  return {
+    name: item.name || 'Unknown',
+    number: item.cardNumber || '',
+    rarity: item.rarity || '',
+    artist: item.artist || '',
+    set: { name: item.setName || '', id: '' },
+    images: {
+      small: item.imageCdnUrl200 || item.imageUrl || '',
+      large: item.imageCdnUrl400 || item.imageCdnUrl || ''
+    },
+    tcgplayer: Object.keys(tcgPrices).length > 0 ? {
+      url: item.tcgPlayerUrl || '',
+      prices: tcgPrices
+    } : null,
+    cardmarket: null,
+    _pptData: item,
+    _source: 'ppt'
+  };
 }
 
 // =====================================================
@@ -744,6 +799,7 @@ async function fetchPPT(cardName) {
 async function performSearch(raw) {
   const parsed = parseQuery(raw);
   const query = buildTCGQuery(parsed);
+  const mySearchId = ++searchId;
 
   showLoader();
 
@@ -751,26 +807,30 @@ async function performSearch(raw) {
   const cacheKey = `tcg:${query}`;
   const cached = getCachedResults(cacheKey);
   if (cached) {
+    if (mySearchId !== searchId) return; // stale
     currentCards = cached;
     renderResults(cached);
     saveRecent(raw);
     return;
   }
 
+  // Try TCG API first (5s timeout)
+  let tcgSuccess = false;
   try {
     const data = await fetchTCG(query);
+    if (mySearchId !== searchId) return;
     const cards = data.data || [];
+    tcgSuccess = true;
     currentCards = cards;
 
-    // Cache results
     setCachedResults(cacheKey, cards);
     saveRecent(raw);
 
     if (cards.length === 0) {
-      // If set+num search failed, retry as name search
       if (parsed.type === 'setnum') {
         const nameQuery = `name:"${raw}"`;
         const nameData = await fetchTCG(nameQuery);
+        if (mySearchId !== searchId) return;
         currentCards = nameData.data || [];
         if (currentCards.length > 0) {
           setCachedResults(`tcg:${nameQuery}`, currentCards);
@@ -783,9 +843,32 @@ async function performSearch(raw) {
       renderResults(cards);
     }
   } catch (err) {
+    if (mySearchId !== searchId) return;
     $tcgStatus.className = 'status-dot red';
-    showError('Failed to fetch card data. Check your connection and try again.');
-    console.error(err);
+    console.warn('TCG API failed, falling back to PriceTracker:', err.message);
+  }
+
+  // Fallback to PriceTracker if TCG API failed
+  if (!tcgSuccess) {
+    const searchTerm = parsed.type === 'name' ? parsed.name : raw;
+    try {
+      const pptResults = await fetchPPT(searchTerm, 20);
+      if (mySearchId !== searchId) return;
+      if (pptResults && pptResults.length > 0) {
+        currentCards = pptResults.map(pptToCard);
+        setCachedResults(cacheKey, currentCards);
+        saveRecent(raw);
+        renderResults(currentCards);
+        showNotice('Using PriceTracker data (TCG API is down)');
+      } else {
+        showError('Both APIs returned no results. Try again later.');
+      }
+    } catch (err2) {
+      if (mySearchId !== searchId) return;
+      $pptStatus.className = 'status-dot red';
+      showError('Both APIs are unreachable. Check your connection and try again.');
+      console.error(err2);
+    }
   }
 }
 
@@ -1192,6 +1275,13 @@ function showEmpty() {
 
 function showError(msg) {
   hideAll();
+  $error.textContent = msg;
+  $error.style.display = 'block';
+}
+
+function showNotice(msg) {
+  // Show a notice WITHOUT hiding results
+  $loader.classList.remove('active');
   $error.textContent = msg;
   $error.style.display = 'block';
 }
