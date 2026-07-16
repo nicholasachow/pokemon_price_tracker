@@ -588,6 +588,7 @@ const TCG_API = 'https://api.pokemontcg.io/v2';
 const TCG_API_KEY = '%%TCG_API_KEY%%';
 const PPT_API = 'https://www.pokemonpricetracker.com';
 const PPT_API_KEY = '%%PPT_API_KEY%%';
+const CORS_PROXY = 'https://corsproxy.io/?url=';
 
 const CACHE_KEY_RECENT = 'ppt_recent_searches';
 const CACHE_KEY_SETS = 'ppt_sets_cache';
@@ -736,7 +737,8 @@ async function fetchPPT(cardName, limit = 1) {
   };
 
   try {
-    const url = `${PPT_API}/api/v2/cards?search=${encodeURIComponent(cardName)}&includeEbay=true&limit=${limit}`;
+    const rawUrl = `${PPT_API}/api/v2/cards?search=${encodeURIComponent(cardName)}&includeEbay=true&limit=${limit}`;
+    const url = CORS_PROXY ? `${CORS_PROXY}${encodeURIComponent(rawUrl)}` : rawUrl;
     const res = await fetch(url, { headers });
     if (!res.ok) return null;
     $pptStatus.className = 'status-dot green';
